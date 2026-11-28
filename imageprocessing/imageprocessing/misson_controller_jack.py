@@ -5,71 +5,70 @@ from geometry_msgs.msg import Twist
 from std_msgs.msg import String, Float32, Bool
 
 
-class MissionController(Node):
+class MissionControllerJack(Node):
     def __init__(self):
-        super().__init__('mission_controller')
+        super().__init__('mission_controller_jack')
 
-        # --- Line Following Parameters ---
+        # --- Proportional Steering & Camera Offset ---
+        # Camera is 8 cm to the right of robot center; tune setpoint & kp on hardware
         self.kp = 0.8
-        self.line_drive_speed = 0.12
+        self.max_angular_z = 0.8
+        self.drive_speed = 0.12
         self.camera_offset_setpoint = -0.4
-        self.line_align_kp = 0.45
-        self.line_lost_trigger_count = 3
 
-        # --- Backup & Creep Parameters ---
-        self.backup_speed = -0.08
-        self.backup_duration_sec = 0.6
-        self.post_drop_retreat_duration_sec = 1.0
-
+        # --- Bottle Distance & Final Creep (~24 cm camera bottom threshold) ---
+        self.bottle_bottom_threshold = 0.92
         self.creep_speed = 0.08
+        # Set creep_duration_sec so creep_speed * duration covers the remaining distance
         self.creep_duration_sec = 2.0
 
-        # --- Object Inspection Window (after backing up) ---
+        # --- Turn & Backup Parameters ---
+        self.turn_speed = 0.55
+        self.turn_180_duration_sec = math.pi / self.turn_speed
+        self.backup_speed = -0.08
+        self.backup_duration_sec = 2.0
+
+        # --- Inspection & Gesture Debounce ---
         self.inspect_duration_sec = 1.0
         self.bottle_votes_needed = 3
-
-        # --- Turn Parameters (180 deg = pi rad) ---
-        self.turn_speed = 0.55  # Keep gentle when carrying a bottle
-        self.turn_180_duration_sec = math.pi / self.turn_speed
-        self.min_turn_before_line_align_sec = self.turn_180_duration_sec * 0.75
-
-        # --- Gesture Debounce ---
         self.gesture_trigger_count = 3
 
         # --- Subscribers ---
         self.create_subscription(String, '/vision/gesture_labels', self.gesture_callback, 10)
-        self.create_subscription(Float32, '/vision/line_error', self.line_error_callback, 10)
-        self.create_subscription(Bool, '/vision/line_detected', self.line_detected_callback, 10)
-        self.create_subscription(String, '/vision/object_labels', self.object_callback, 10)
+        self.create_subscription(Bool, '/vision/bottle_detected', self.bottle_detected_callback, 10)
+        self.create_subscription(Float32, '/vision/bottle_error', self.bottle_error_callback, 10)
+        self.create_subscription(Float32, '/vision/bottle_bottom_norm', self.bottle_bottom_callback, 10)
+        self.create_subscription(Bool, '/vision/person_detected', self.person_detected_callback, 10)
+        self.create_subscription(Float32, '/vision/person_error', self.person_error_callback, 10)
         self.create_subscription(String, '/arm/status', self.arm_status_callback, 10)
 
         # --- Publishers ---
         self.cmd_vel_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.arm_cmd_pub = self.create_publisher(String, '/arm/command', 10)
 
-        # --- Latest Topic State ---
+        # --- Latest Sensor State ---
         self.current_gesture = "None"
-        self.current_objects = []
-        self.line_error = 0.0
-        self.line_detected = False
-        self.line_lost_count = 0
+        self.bottle_detected = False
+        self.bottle_error = 0.0
+        self.bottle_bottom_norm = 0.0
+        self.person_detected = False
+        self.person_error = 0.0
         self.arm_status = "IDLE"
 
-        self.navigation_paused = False
-        self.open_hand_count = 0
+        # --- Debounce & Distance Tracking ---
         self.thumbs_up_count = 0
-        self.bottle_inspect_votes = 0
+        self.open_hand_count = 0
+        self.bottle_votes = 0
+        self.approach_start_time = None
+        self.approach_elapsed_sec = 0.0
 
-        # --- State Machine ---
-        # FOLLOW_LINE -> BACKING_UP -> INSPECT_OBJECT ->
-        #   (no bottle) STOPPED_FOR_OBJECT
-        #   (bottle)    CREEP_FORWARD -> GRABBING -> TURNING_TO_PLACE -> RELEASING -> POST_DROP_RETREAT -> TURNING_BACK -> FOLLOW_LINE
-        self.state = "FOLLOW_LINE"
+        # --- Mission State ---
+        self.state = "IDLE"
         self.state_start_time = self.now_sec()
         self.arm_command_sent = False
 
         self.timer = self.create_timer(0.1, self.control_loop)
-        self.get_logger().info("MissionController initialized.")
+        self.get_logger().info("MissionControllerJack initialized in IDLE state.")
 
     def now_sec(self):
         return self.get_clock().now().nanoseconds / 1e9
@@ -77,17 +76,20 @@ class MissionController(Node):
     def gesture_callback(self, msg):
         self.current_gesture = msg.data.strip()
 
-    def line_error_callback(self, msg):
-        self.line_error = float(msg.data)
+    def bottle_detected_callback(self, msg):
+        self.bottle_detected = bool(msg.data)
 
-    def line_detected_callback(self, msg):
-        self.line_detected = bool(msg.data)
+    def bottle_error_callback(self, msg):
+        self.bottle_error = float(msg.data)
 
-    def object_callback(self, msg):
-        if msg.data.strip():
-            self.current_objects = [item.strip() for item in msg.data.split(",") if item.strip()]
-        else:
-            self.current_objects = []
+    def bottle_bottom_callback(self, msg):
+        self.bottle_bottom_norm = float(msg.data)
+
+    def person_detected_callback(self, msg):
+        self.person_detected = bool(msg.data)
+
+    def person_error_callback(self, msg):
+        self.person_error = float(msg.data)
 
     def arm_status_callback(self, msg):
         self.arm_status = msg.data.strip()
@@ -111,83 +113,88 @@ class MissionController(Node):
         self.state = new_state
         self.state_start_time = self.now_sec()
         self.arm_command_sent = False
-        if new_state == "FOLLOW_LINE":
-            self.line_lost_count = 0
-        if new_state == "INSPECT_OBJECT":
-            self.bottle_inspect_votes = 0
+        self.thumbs_up_count = 0
+        self.open_hand_count = 0
+        if new_state == "VERIFY_BOTTLE":
+            self.bottle_votes = 0
+        elif new_state == "DRIVE_TO_BOTTLE":
+            self.approach_start_time = self.now_sec()
+            self.approach_elapsed_sec = 0.0
         self.get_logger().info(f"State -> {new_state}")
 
-    def handle_gestures(self):
-        if self.current_gesture == "open_hand":
-            self.open_hand_count = min(10, self.open_hand_count + 1)
-            self.thumbs_up_count = 0
-        elif self.current_gesture == "thumbs_up":
+    def update_gesture_counts(self):
+        if self.current_gesture == "thumbs_up":
             self.thumbs_up_count = min(10, self.thumbs_up_count + 1)
-            self.open_hand_count = 0
-        else:
             self.open_hand_count = max(0, self.open_hand_count - 1)
+        elif self.current_gesture == "open_hand":
+            self.open_hand_count = min(10, self.open_hand_count + 1)
             self.thumbs_up_count = max(0, self.thumbs_up_count - 1)
+        else:
+            self.thumbs_up_count = max(0, self.thumbs_up_count - 1)
+            self.open_hand_count = max(0, self.open_hand_count - 1)
 
-        if self.open_hand_count >= self.gesture_trigger_count and not self.navigation_paused:
-            self.navigation_paused = True
-            self.open_hand_count = 0
-            self.publish_stop()
-            self.get_logger().info("Open hand detected: paused.")
-        elif self.thumbs_up_count >= self.gesture_trigger_count and self.navigation_paused:
-            self.navigation_paused = False
-            self.thumbs_up_count = 0
-            self.get_logger().info("Thumbs up detected: resumed.")
-
-    def follow_line_step(self):
-        error = self.line_error - self.camera_offset_setpoint
+    def proportional_steer(self, raw_error):
+        error = raw_error - self.camera_offset_setpoint
         angular_z = -self.kp * error
-        self.publish_twist(self.line_drive_speed, angular_z)
+        return max(-self.max_angular_z, min(self.max_angular_z, angular_z))
 
     def control_loop(self):
-        self.handle_gestures()
-
-        if self.navigation_paused:
-            self.publish_stop()
-            return
-
+        self.update_gesture_counts()
         elapsed = self.now_sec() - self.state_start_time
 
-        if self.state == "FOLLOW_LINE":
-            if not self.line_detected:
-                self.publish_stop()
-                self.line_lost_count += 1
-                if self.line_lost_count >= self.line_lost_trigger_count:
-                    self.transition_to("BACKING_UP")
-                return
-            self.line_lost_count = 0
-            self.follow_line_step()
-
-        elif self.state == "BACKING_UP":
-            if elapsed < self.backup_duration_sec:
-                self.publish_twist(self.backup_speed, 0.0)
-            else:
-                self.publish_stop()
-                self.transition_to("INSPECT_OBJECT")
-
-        elif self.state == "INSPECT_OBJECT":
+        if self.state == "IDLE":
             self.publish_stop()
-            if "bottle" in self.current_objects:
-                self.bottle_inspect_votes = min(self.bottle_votes_needed, self.bottle_inspect_votes + 1)
+            if self.thumbs_up_count >= self.gesture_trigger_count:
+                self.get_logger().info("Thumbs-up confirmed: starting mission.")
+                self.transition_to("TURN_TO_SEARCH")
+
+        elif self.state == "TURN_TO_SEARCH":
+            if elapsed < self.turn_180_duration_sec:
+                self.publish_twist(0.0, self.turn_speed)
             else:
-                self.bottle_inspect_votes = max(0, self.bottle_inspect_votes - 1)
+                self.publish_stop()
+                self.transition_to("VERIFY_BOTTLE")
+
+        elif self.state == "VERIFY_BOTTLE":
+            self.publish_stop()
+            if self.bottle_detected:
+                self.bottle_votes = min(self.bottle_votes_needed, self.bottle_votes + 1)
+            else:
+                self.bottle_votes = max(0, self.bottle_votes - 1)
 
             if elapsed >= self.inspect_duration_sec:
-                if self.bottle_inspect_votes >= self.bottle_votes_needed:
-                    self.get_logger().info("Bottle confirmed after backup.")
-                    self.transition_to("CREEP_FORWARD")
+                if self.bottle_votes >= self.bottle_votes_needed:
+                    self.get_logger().info("Water bottle confirmed.")
+                    self.transition_to("DRIVE_TO_BOTTLE")
                 else:
-                    self.get_logger().info("No bottle detected after backup: stopping for obstacle.")
-                    self.transition_to("STOPPED_FOR_OBJECT")
+                    self.get_logger().info("No water bottle found: returning to idle.")
+                    self.transition_to("RETURN_IDLE_TURN")
 
-        elif self.state == "STOPPED_FOR_OBJECT":
-            self.publish_stop()
+        elif self.state == "RETURN_IDLE_TURN":
+            if elapsed < self.turn_180_duration_sec:
+                self.publish_twist(0.0, -self.turn_speed)
+            else:
+                self.publish_stop()
+                self.transition_to("IDLE")
 
-        elif self.state == "CREEP_FORWARD":
+        elif self.state == "DRIVE_TO_BOTTLE":
+            if self.approach_start_time is not None:
+                self.approach_elapsed_sec = self.now_sec() - self.approach_start_time
+
+            if self.bottle_bottom_norm >= self.bottle_bottom_threshold:
+                self.publish_stop()
+                self.get_logger().info("Bottle near ~24 cm camera limit: creeping forward.")
+                self.transition_to("CREEP_TO_BOTTLE")
+                return
+
+            if self.bottle_detected:
+                angular_z = self.proportional_steer(self.bottle_error)
+                self.publish_twist(self.drive_speed, angular_z)
+            else:
+                # Drive straight if bottle briefly drops from view
+                self.publish_twist(self.drive_speed, 0.0)
+
+        elif self.state == "CREEP_TO_BOTTLE":
             if elapsed < self.creep_duration_sec:
                 self.publish_twist(self.creep_speed, 0.0)
             else:
@@ -200,63 +207,60 @@ class MissionController(Node):
                 self.send_arm_command("grab")
                 self.arm_command_sent = True
             elif self.arm_status == "GRAB_COMPLETE":
-                self.transition_to("TURNING_TO_PLACE")
+                self.transition_to("BACK_UP_WITH_BOTTLE")
 
-        elif self.state == "TURNING_TO_PLACE":
-            # Use the visible line to finish aligning after most of the turn.
-            if elapsed >= self.min_turn_before_line_align_sec and self.line_detected:
-                error = self.line_error - self.camera_offset_setpoint
-                if abs(error) < 0.08:
-                    self.publish_stop()
-                    self.transition_to("RELEASING")
-                    return
-                align_angular_z = max(-0.45, min(0.45, -self.line_align_kp * error))
-                self.publish_twist(0.0, align_angular_z)
-                return
+        elif self.state == "BACK_UP_WITH_BOTTLE":
+            if elapsed < self.backup_duration_sec:
+                self.publish_twist(self.backup_speed, 0.0)
+            else:
+                self.publish_stop()
+                self.transition_to("TURN_TO_PERSON")
 
+        elif self.state == "TURN_TO_PERSON":
             if elapsed < self.turn_180_duration_sec:
                 self.publish_twist(0.0, self.turn_speed)
             else:
                 self.publish_stop()
-                self.transition_to("RELEASING")
+                if self.person_detected:
+                    self.get_logger().info("Person detected: driving toward person.")
+                    self.transition_to("DRIVE_TO_PERSON")
+                else:
+                    self.get_logger().info("No person detected: driving approach time fallback.")
+                    self.transition_to("DRIVE_FALLBACK_DISTANCE")
 
-        elif self.state == "RELEASING":
+        elif self.state == "DRIVE_TO_PERSON":
+            if self.open_hand_count >= self.gesture_trigger_count:
+                self.publish_stop()
+                self.get_logger().info("Open-hand gesture confirmed: placing bottle.")
+                self.transition_to("RELEASING_BOTTLE")
+                return
+
+            if self.person_detected:
+                angular_z = self.proportional_steer(self.person_error)
+                self.publish_twist(self.drive_speed, angular_z)
+            else:
+                self.publish_twist(self.drive_speed, 0.0)
+
+        elif self.state == "DRIVE_FALLBACK_DISTANCE":
+            if elapsed < self.approach_elapsed_sec:
+                self.publish_twist(self.drive_speed, 0.0)
+            else:
+                self.publish_stop()
+                self.transition_to("RELEASING_BOTTLE")
+
+        elif self.state == "RELEASING_BOTTLE":
             self.publish_stop()
             if not self.arm_command_sent:
                 self.send_arm_command("release")
                 self.arm_command_sent = True
             elif self.arm_status == "RELEASE_COMPLETE":
-                self.transition_to("POST_DROP_RETREAT")
+                self.transition_to("IDLE")
 
-        elif self.state == "POST_DROP_RETREAT":
-            if elapsed < self.post_drop_retreat_duration_sec:
-                self.publish_twist(self.backup_speed, 0.0)
-            else:
-                self.publish_stop()
-                self.transition_to("TURNING_BACK")
-
-        elif self.state == "TURNING_BACK":
-            # Once past 75% of the turn window and the line is visible, use line_error to finish aligning
-            if elapsed >= self.min_turn_before_line_align_sec and self.line_detected:
-                error = self.line_error - self.camera_offset_setpoint
-                if abs(error) < 0.08:
-                    self.publish_stop()
-                    self.transition_to("FOLLOW_LINE")
-                    return
-                align_angular_z = max(-0.45, min(0.45, -self.line_align_kp * error))
-                self.publish_twist(0.0, align_angular_z)
-                return
-
-            if elapsed < self.turn_180_duration_sec:
-                self.publish_twist(0.0, -self.turn_speed)
-            else:
-                self.publish_stop()
-                self.transition_to("FOLLOW_LINE")
 
 
 def main(args=None):
     rclpy.init(args=args)
-    node = MissionController()
+    node = MissionControllerJack()
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
