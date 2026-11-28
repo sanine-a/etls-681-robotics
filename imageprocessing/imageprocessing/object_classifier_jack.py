@@ -33,7 +33,7 @@ class ObjectClassifierJack(Node):
             10
         )
 
-        # Publishers (plain Bool / Float32 topics matching line_follower.py)
+        # Publishers
         self.bottle_detected_pub = self.create_publisher(Bool, '/vision/bottle_detected', 10)
         self.bottle_error_pub = self.create_publisher(Float32, '/vision/bottle_error', 10)
         self.bottle_bottom_pub = self.create_publisher(Float32, '/vision/bottle_bottom_norm', 10)
@@ -68,7 +68,7 @@ class ObjectClassifierJack(Node):
         bottles = []
         people = []
 
-        for r in results:
+        for r in results: # Not necessary since only one r will be returned due to having one image
             for box in r.boxes:
                 cls = int(box.cls[0])
                 label = self.model.names[cls]
@@ -99,8 +99,8 @@ class ObjectClassifierJack(Node):
 
         # --- Leftmost Water Bottle ---
         bottle_detected_msg = Bool()
-        bottle_error_msg = Float32()
-        bottle_bottom_msg = Float32()
+        bottle_error_msg = Float32() # Error is normalized distance from center of image (-1.0 to 1.0)
+        bottle_bottom_msg = Float32() # Normalized distance from bottom of image (0.0 to 1.0, where 1.0 is at the bottom of the image)
 
         if bottles:
             leftmost = min(bottles, key=lambda b: (b["box"][0] + b["box"][2]) / 2.0)
@@ -130,7 +130,7 @@ class ObjectClassifierJack(Node):
 
         # --- Closest Person (largest bounding box) ---
         person_detected_msg = Bool()
-        person_error_msg = Float32()
+        person_error_msg = Float32() # Error is normalized distance from center of image (-1.0 to 1.0)
 
         if people:
             closest_person = max(
