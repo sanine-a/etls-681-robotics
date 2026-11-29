@@ -26,7 +26,11 @@ class LineFollower(Node):
         self.declare_parameter('publish_debug_image', True)
         self.debug_image_pub = self.create_publisher(Image, '/vision/line_debug_image', 10)
 
+        # Adaptive thresholding state
+        self.current_thresh = 100
+
         self.get_logger().info("LineFollower node initialized.")
+
 
     def image_callback(self, msg):
         frame = np.frombuffer(msg.data, dtype=np.uint8)
@@ -41,44 +45,46 @@ class LineFollower(Node):
         height, width, _ = frame.shape
 
         # Focus on the bottom strip of the image where the line is close to the robot
-        roi_height_start = int(height * 0.9)  # Bottom 10% of the image
+        roi_height_start = int(height * 0.85) # Bottom 85% of the image
         roi = frame[roi_height_start:height, 0:width]
 
-        # Convert to grayscale and blur slightly to reduce floor texture noise
-        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+        # Adaptive thresholding: try current threshold, then alternate if needed
+        thresholds = [self.current_thresh, 50 if self.current_thresh == 100 else 100]
+        cx = None
+        area = 0.0
+        largest_contour = None
+        for thresh_val in thresholds:
+            gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+            _, thresh = cv2.threshold(gray, thresh_val, 255, cv2.THRESH_BINARY_INV)
+            contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if contours:
+                # Find the largest contour in the region of interest
+                candidate = max(contours, key=cv2.contourArea)
+                candidate_area = cv2.contourArea(candidate)
+                if ((candidate_area > 300) and (candidate_area < 1500)):
+                    M = cv2.moments(candidate)
+                    if M["m00"] > 0:
+                        cx = int(M["m10"] / M["m00"])
+                        area = candidate_area
+                        largest_contour = candidate
+                        self.current_thresh = thresh_val
+                        break
 
-        # Automatically adapts the cutoff to dark vs. bright lighting directions
-        _, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-
-        # Find contours of potential lines
-        contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
+        # Update threshold state for next frame
+        if cx is None:
+            # Switch threshold for next attempt
+            self.current_thresh = 50 if self.current_thresh == 100 else 100
 
         line_detected_msg = Bool()
         error_msg = Float32()
         debug_frame = frame.copy()
-        cx = None
-        area = 0.0
 
-        if contours:
-            # Find the largest contour in the region of interest
-            largest_contour = max(contours, key=cv2.contourArea)
-            area = cv2.contourArea(largest_contour)
-
-            if ((area > 150) and (area < 1000)): # Minimum area threshold to ignore small noise and then make sure we are not just seeing a large dark area
-                M = cv2.moments(largest_contour)
-                if M["m00"] > 0: # Avoid division by zero by checking if the area is greater than zero
-                    cx = int(M["m10"] / M["m00"]) # x-centroid calculated by taking first-order horizontal moment and dividing it by the total area
-
-                    # Calculate error: distance from frame center (-1.0 to 1.0 normalized)
-                    frame_center_x = width / 2.0
-                    error = (cx - frame_center_x) / frame_center_x
-
-                    error_msg.data = float(error)
-                    line_detected_msg.data = True
-
-        if cx is None:
+        if cx is not None:
+            frame_center_x = width / 2.0
+            error = (cx - frame_center_x) / frame_center_x
+            error_msg.data = float(error)
+            line_detected_msg.data = True
+        else:
             line_detected_msg.data = False
             error_msg.data = 0.0
 
@@ -86,7 +92,7 @@ class LineFollower(Node):
         cv2.rectangle(debug_frame, (0, roi_height_start), (width - 1, height - 1), (255, 0, 255), 1)
         cv2.line(debug_frame, (int(width / 2), roi_height_start), (int(width / 2), height - 1), (255, 255, 0), 1)
 
-        if line_detected_msg.data:
+        if largest_contour is not None and cx is not None:
             contour = largest_contour[:, 0, :].copy()
             contour[:, 1] += roi_height_start
             cv2.drawContours(debug_frame, [contour], -1, (0, 255, 0), 2)
