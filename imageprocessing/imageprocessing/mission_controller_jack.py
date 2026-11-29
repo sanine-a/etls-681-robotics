@@ -20,13 +20,13 @@ class MissionControllerJack(Node):
         self.bottle_bottom_threshold = 0.92
         self.creep_speed = 0.08
         # Set creep_duration_sec so creep_speed * duration covers the remaining distance
-        self.creep_duration_sec = 2.0
+        self.creep_duration_sec = 1.3
 
         # --- Turn & Backup Parameters ---
         self.turn_speed = 0.55
         self.turn_180_duration_sec = math.pi / self.turn_speed
         self.backup_speed = -0.08
-        self.backup_duration_sec = 2.0
+        self.backup_duration_sec = 1.3
 
         # --- Inspection & Gesture Debounce ---
         self.inspect_duration_sec = 1.0

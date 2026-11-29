@@ -36,6 +36,7 @@ setup(
             'line_follower = imageprocessing.line_follower:main',
             'mission_controller = imageprocessing.mission_controller:main',
             'object_classifier_jack = imageprocessing.object_classifier_jack:main',
+            'mission_controller_jack = imageprocessing.mission_controller_jack:main',
         ],
     },
 )
