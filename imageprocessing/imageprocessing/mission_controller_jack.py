@@ -14,7 +14,7 @@ class MissionControllerJack(Node):
         self.kp = 0.8
         self.max_angular_z = 0.8
         self.drive_speed = 0.12
-        self.camera_offset_setpoint = -0.4
+        self.camera_offset_setpoint = -0.3
 
         # --- Bottle Distance & Final Creep (~24 cm camera bottom threshold) ---
         self.bottle_bottom_threshold = 0.92
@@ -254,8 +254,14 @@ class MissionControllerJack(Node):
                 self.send_arm_command("release")
                 self.arm_command_sent = True
             elif self.arm_status == "RELEASE_COMPLETE":
-                self.transition_to("IDLE")
+                self.transition_to("BACK_UP_AT_END")
 
+        elif self.state == "BACK_UP_AT_END":
+            if elapsed < self.backup_duration_sec:
+                self.publish_twist(self.backup_speed, 0.0)
+            else:
+                self.publish_stop()
+                self.transition_to("IDLE")
 
 
 def main(args=None):

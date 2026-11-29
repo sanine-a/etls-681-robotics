@@ -11,7 +11,7 @@ from sensor_msgs.msg import Image
 from std_msgs.msg import String, Float32, Bool
 
 TARGET_OBJECTS = ["bottle", "person"]
-MIN_CONFIDENCE = 0.2
+MIN_CONFIDENCE = 0.3
 
 
 class ObjectClassifierJack(Node):
