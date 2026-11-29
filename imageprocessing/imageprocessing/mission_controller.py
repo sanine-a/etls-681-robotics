@@ -14,7 +14,7 @@ class MissionController(Node):
         self.line_drive_speed = 0.12
         self.camera_offset_setpoint = -0.4
         self.line_align_kp = 0.45
-        self.line_lost_trigger_count = 3
+        self.line_lost_trigger_count = 5
 
         # --- Backup & Creep Parameters ---
         self.backup_speed = -0.08

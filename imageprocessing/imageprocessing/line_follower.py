@@ -41,15 +41,19 @@ class LineFollower(Node):
         height, width, _ = frame.shape
 
         # Focus on the bottom strip of the image where the line is close to the robot
-        roi_height_start = int(height * 0.9) # Bottom 90% of the image
+        roi_height_start = int(height * 0.9)  # Bottom 10% of the image
         roi = frame[roi_height_start:height, 0:width]
 
-        # Convert to grayscale and threshold to find the dark line
+        # Convert to grayscale and blur slightly to reduce floor texture noise
         gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        _, thresh = cv2.threshold(gray, 80, 255, cv2.THRESH_BINARY_INV)
+        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+
+        # Automatically adapts the cutoff to dark vs. bright lighting directions
+        _, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
 
         # Find contours of potential lines
         contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
 
         line_detected_msg = Bool()
         error_msg = Float32()
