@@ -3,6 +3,7 @@ import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Twist
 from std_msgs.msg import String, Float32, Bool
+from nav_msgs.msg import Odometry
 
 
 class MissionControllerJack(Node):
@@ -41,6 +42,7 @@ class MissionControllerJack(Node):
         self.create_subscription(Bool, '/vision/person_detected', self.person_detected_callback, 10)
         self.create_subscription(Float32, '/vision/person_error', self.person_error_callback, 10)
         self.create_subscription(String, '/arm/status', self.arm_status_callback, 10)
+        self.create_subscription(Odometry, '/odom', self.odom_callback, 10)
 
         # --- Publishers ---
         self.cmd_vel_pub = self.create_publisher(Twist, '/cmd_vel', 10)
@@ -54,6 +56,7 @@ class MissionControllerJack(Node):
         self.person_detected = False
         self.person_error = 0.0
         self.arm_status = "IDLE"
+        self.current_pose = None
 
         # --- Debounce & Distance Tracking ---
         self.thumbs_up_count = 0
@@ -61,6 +64,7 @@ class MissionControllerJack(Node):
         self.bottle_votes = 0
         self.approach_start_time = None
         self.approach_elapsed_sec = 0.0
+        self.start_pose = None
 
         # --- Mission State ---
         self.state = "IDLE"
@@ -68,7 +72,7 @@ class MissionControllerJack(Node):
         self.arm_command_sent = False
 
         self.timer = self.create_timer(0.1, self.control_loop)
-        self.get_logger().info("MissionControllerJack initialized in IDLE state.")
+        self.get_logger().info("MissionControllerJack ready.")
 
     def now_sec(self):
         return self.get_clock().now().nanoseconds / 1e9
@@ -93,6 +97,9 @@ class MissionControllerJack(Node):
 
     def arm_status_callback(self, msg):
         self.arm_status = msg.data.strip()
+
+    def odom_callback(self, msg):
+        self.current_pose = msg.pose.pose
 
     def publish_twist(self, linear_x=0.0, angular_z=0.0):
         twist = Twist()
@@ -138,13 +145,28 @@ class MissionControllerJack(Node):
         angular_z = -self.kp * error
         return max(-self.max_angular_z, min(self.max_angular_z, angular_z))
 
+    def get_yaw(self, q):
+        # Convert quaternion to yaw in radians
+        siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
+        cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+        return math.atan2(siny_cosp, cosy_cosp)
+
+    def normalize_angle(self, angle):
+        # Keep angle within [-pi, pi]
+        while angle > math.pi:
+            angle -= 2 * math.pi
+        while angle < -math.pi:
+            angle += 2 * math.pi
+        return angle
+
     def control_loop(self):
         self.update_gesture_counts()
         elapsed = self.now_sec() - self.state_start_time
 
         if self.state == "IDLE":
             self.publish_stop()
-            if self.thumbs_up_count >= self.gesture_trigger_count:
+            if self.thumbs_up_count >= self.gesture_trigger_count and self.current_pose is not None:
+                self.start_pose = self.current_pose
                 self.get_logger().info("Thumbs-up confirmed: starting mission.")
                 self.transition_to("TURN_TO_SEARCH")
 
@@ -261,7 +283,46 @@ class MissionControllerJack(Node):
                 self.publish_twist(self.backup_speed, 0.0)
             else:
                 self.publish_stop()
+                self.transition_to("RETURN_TO_START")
+
+        elif self.state == "RETURN_TO_START":
+            dx = self.start_pose.position.x - self.current_pose.position.x
+            dy = self.start_pose.position.y - self.current_pose.position.y
+            distance = math.hypot(dx, dy)
+
+            # Stop driving once within 3 cm of start
+            if distance < 0.03:
+                self.publish_stop()
+                self.transition_to("RETURN_ALIGN")
+                return
+
+            target_yaw = math.atan2(dy, dx)
+            current_yaw = self.get_yaw(self.current_pose.orientation)
+            yaw_error = self.normalize_angle(target_yaw - current_yaw)
+
+            # Turn in place first if facing away from home (> ~23 degrees)
+            if abs(yaw_error) > 0.4:
+                linear_x = 0.0
+            else:
+                linear_x = min(self.drive_speed, 0.5 * distance)
+
+            angular_z = max(-self.max_angular_z, min(self.max_angular_z, 1.5 * yaw_error))
+            self.publish_twist(linear_x, angular_z)
+
+        elif self.state == 'RETURN_ALIGN':
+            start_yaw = self.get_yaw(self.start_pose.orientation)
+            current_yaw = self.get_yaw(self.current_pose.orientation)
+            yaw_error = self.normalize_angle(start_yaw - current_yaw)
+
+            # Stop once within ~2 degrees of original heading
+            if abs(yaw_error) < 0.035:
+                self.publish_stop()
                 self.transition_to("IDLE")
+                self.get_logger().info('Returned to start pose!')
+                return
+
+            angular_z = max(-self.max_angular_z, min(self.max_angular_z, 1.5 * yaw_error))
+            self.publish_twist(0.0, angular_z)
 
 
 def main(args=None):
