@@ -62,14 +62,13 @@ class MissionControllerJack(Node):
         self.thumbs_up_count = 0
         self.open_hand_count = 0
         self.bottle_votes = 0
-        self.approach_start_time = None
-        self.approach_elapsed_sec = 0.0
         self.start_pose = None
 
         # --- Mission State ---
         self.state = "IDLE"
         self.state_start_time = self.now_sec()
         self.arm_command_sent = False
+        self.go_to_person = True
 
         self.timer = self.create_timer(0.1, self.control_loop)
         self.get_logger().info("MissionControllerJack ready.")
@@ -124,9 +123,8 @@ class MissionControllerJack(Node):
         self.open_hand_count = 0
         if new_state == "VERIFY_BOTTLE":
             self.bottle_votes = 0
-        elif new_state == "DRIVE_TO_BOTTLE":
-            self.approach_start_time = self.now_sec()
-            self.approach_elapsed_sec = 0.0
+        if new_state == "IDLE":
+            self.go_to_person = True
         self.get_logger().info(f"State -> {new_state}")
 
     def update_gesture_counts(self):
@@ -190,19 +188,9 @@ class MissionControllerJack(Node):
                     self.transition_to("DRIVE_TO_BOTTLE")
                 else:
                     self.get_logger().info("No water bottle found: returning to idle.")
-                    self.transition_to("RETURN_IDLE_TURN")
-
-        elif self.state == "RETURN_IDLE_TURN":
-            if elapsed < self.turn_180_duration_sec:
-                self.publish_twist(0.0, -self.turn_speed)
-            else:
-                self.publish_stop()
-                self.transition_to("IDLE")
+                    self.transition_to("RETURN_TO_START")
 
         elif self.state == "DRIVE_TO_BOTTLE":
-            if self.approach_start_time is not None:
-                self.approach_elapsed_sec = self.now_sec() - self.approach_start_time
-
             if self.bottle_bottom_norm >= self.bottle_bottom_threshold:
                 self.publish_stop()
                 self.get_logger().info("Bottle near ~24 cm camera limit: creeping forward.")
@@ -244,11 +232,13 @@ class MissionControllerJack(Node):
             else:
                 self.publish_stop()
                 if self.person_detected:
+                    self.go_to_person = True
                     self.get_logger().info("Person detected: driving toward person.")
                     self.transition_to("DRIVE_TO_PERSON")
                 else:
-                    self.get_logger().info("No person detected: driving approach time fallback.")
-                    self.transition_to("DRIVE_FALLBACK_DISTANCE")
+                    self.go_to_person = False
+                    self.get_logger().info("No person detected: returning to home position.")
+                    self.transition_to("RETURN_TO_START")
 
         elif self.state == "DRIVE_TO_PERSON":
             if self.open_hand_count >= self.gesture_trigger_count:
@@ -263,20 +253,16 @@ class MissionControllerJack(Node):
             else:
                 self.publish_twist(self.drive_speed, 0.0)
 
-        elif self.state == "DRIVE_FALLBACK_DISTANCE":
-            if elapsed < self.approach_elapsed_sec:
-                self.publish_twist(self.drive_speed, 0.0)
-            else:
-                self.publish_stop()
-                self.transition_to("RELEASING_BOTTLE")
-
         elif self.state == "RELEASING_BOTTLE":
             self.publish_stop()
             if not self.arm_command_sent:
                 self.send_arm_command("release")
                 self.arm_command_sent = True
             elif self.arm_status == "RELEASE_COMPLETE":
-                self.transition_to("BACK_UP_AT_END")
+                if self.go_to_person:
+                    self.transition_to("BACK_UP_AT_END")
+                else:
+                    self.transition_to("IDLE")
 
         elif self.state == "BACK_UP_AT_END":
             if elapsed < self.backup_duration_sec:
@@ -317,8 +303,12 @@ class MissionControllerJack(Node):
             # Stop once within ~2 degrees of original heading
             if abs(yaw_error) < 0.035:
                 self.publish_stop()
-                self.transition_to("IDLE")
-                self.get_logger().info('Returned to start pose!')
+
+                if self.go_to_person:
+                    self.transition_to("IDLE")
+                    self.get_logger().info('Returned to start pose!')
+                else:
+                    self.transition_to("RELEASING_BOTTLE")
                 return
 
             angular_z = max(-self.max_angular_z, min(self.max_angular_z, 1.5 * yaw_error))
