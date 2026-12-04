@@ -128,12 +128,12 @@ class MissionController(Node):
             self.open_hand_count = max(0, self.open_hand_count - 1)
             self.thumbs_up_count = max(0, self.thumbs_up_count - 1)
 
-        if self.open_hand_count >= self.gesture_trigger_count and not self.navigation_paused:
+        if self.open_hand_count >= self.gesture_trigger_count and not self.navigation_paused and self.state == "FOLLOW_LINE":
             self.navigation_paused = True
             self.open_hand_count = 0
             self.publish_stop()
             self.get_logger().info("Open hand detected: paused.")
-        elif self.thumbs_up_count >= self.gesture_trigger_count and self.navigation_paused:
+        elif self.thumbs_up_count >= self.gesture_trigger_count and self.navigation_paused and self.state == "FOLLOW_LINE":
             self.navigation_paused = False
             self.thumbs_up_count = 0
             self.get_logger().info("Thumbs up detected: resumed.")
