@@ -21,16 +21,17 @@ class MissionControllerJack(Node):
         self.bottle_bottom_threshold = 0.92
         self.creep_speed = 0.08
         # Set creep_duration_sec so creep_speed * duration covers the remaining distance
-        self.creep_duration_sec = 1.3
+        self.creep_duration_sec = 1.1
 
         # --- Turn & Backup Parameters ---
         self.turn_speed = 0.55
-        self.turn_180_duration_sec = math.pi / self.turn_speed
+        self.extra_turn = 0.2
+        self.turn_180_duration_sec = (math.pi / self.turn_speed) + self.extra_turn
         self.backup_speed = -0.08
         self.backup_duration_sec = 1.3
 
         # --- Inspection & Gesture Debounce ---
-        self.inspect_duration_sec = 1.0
+        self.inspect_duration_sec = 2.0
         self.bottle_votes_needed = 3
         self.gesture_trigger_count = 3
 
@@ -69,6 +70,7 @@ class MissionControllerJack(Node):
         self.state_start_time = self.now_sec()
         self.arm_command_sent = False
         self.go_to_person = True
+        self.have_bottle = False
 
         self.timer = self.create_timer(0.1, self.control_loop)
         self.get_logger().info("MissionControllerJack ready.")
@@ -217,6 +219,7 @@ class MissionControllerJack(Node):
                 self.send_arm_command("grab")
                 self.arm_command_sent = True
             elif self.arm_status == "GRAB_COMPLETE":
+                self.have_bottle = True
                 self.transition_to("BACK_UP_WITH_BOTTLE")
 
         elif self.state == "BACK_UP_WITH_BOTTLE":
@@ -224,21 +227,17 @@ class MissionControllerJack(Node):
                 self.publish_twist(self.backup_speed, 0.0)
             else:
                 self.publish_stop()
-                self.transition_to("TURN_TO_PERSON")
+                self.transition_to("RETURN_TO_START")
 
         elif self.state == "TURN_TO_PERSON":
-            if elapsed < self.turn_180_duration_sec:
-                self.publish_twist(0.0, self.turn_speed)
+            self.publish_stop()
+            if self.person_detected:
+                self.get_logger().info("Person detected: driving toward person.")
+                self.transition_to("DRIVE_TO_PERSON")
             else:
-                self.publish_stop()
-                if self.person_detected:
-                    self.go_to_person = True
-                    self.get_logger().info("Person detected: driving toward person.")
-                    self.transition_to("DRIVE_TO_PERSON")
-                else:
-                    self.go_to_person = False
-                    self.get_logger().info("No person detected: returning to home position.")
-                    self.transition_to("RETURN_TO_START")
+                self.go_to_person = False
+                self.get_logger().info("No person detected: returning to home position.")
+                self.transition_to("RELEASING_BOTTLE")
 
         elif self.state == "DRIVE_TO_PERSON":
             if self.open_hand_count >= self.gesture_trigger_count:
@@ -259,6 +258,7 @@ class MissionControllerJack(Node):
                 self.send_arm_command("release")
                 self.arm_command_sent = True
             elif self.arm_status == "RELEASE_COMPLETE":
+                self.have_bottle = False
                 if self.go_to_person:
                     self.transition_to("BACK_UP_AT_END")
                 else:
@@ -304,11 +304,11 @@ class MissionControllerJack(Node):
             if abs(yaw_error) < 0.035:
                 self.publish_stop()
 
-                if self.go_to_person:
+                if self.have_bottle:
+                    self.transition_to("TURN_TO_PERSON")
+                else:
                     self.transition_to("IDLE")
                     self.get_logger().info('Returned to start pose!')
-                else:
-                    self.transition_to("RELEASING_BOTTLE")
                 return
 
             angular_z = max(-self.max_angular_z, min(self.max_angular_z, 1.5 * yaw_error))
