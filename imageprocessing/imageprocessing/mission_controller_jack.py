@@ -13,21 +13,21 @@ class MissionControllerJack(Node):
         # --- Proportional Steering & Camera Offset ---
         # Camera is 8 cm to the right of robot center; tune setpoint & kp on hardware
         self.kp = 0.6
-        self.max_angular_z = 0.8
-        self.drive_speed = 0.12
+        self.max_angular_z = 0.6
+        self.drive_speed = 0.08
         self.camera_offset_setpoint = -0.35
 
         # --- Bottle Distance & Final Creep (~24 cm camera bottom threshold) ---
         self.bottle_bottom_threshold = 0.92
         self.creep_speed = 0.08
         # Set creep_duration_sec so creep_speed * duration covers the remaining distance
-        self.creep_duration_sec = 0.8
+        self.creep_duration_sec = 1.5
 
         # --- Turn & Backup Parameters ---
         self.turn_speed = 0.55
         self.extra_turn = 0.2
         self.turn_180_duration_sec = (math.pi / self.turn_speed) + self.extra_turn
-        self.return_heading_offset_rad = 0.0
+        self.return_heading_offset_rad = 0.5
         self.backup_speed = -0.08
         self.backup_duration_sec = 1.3
 
@@ -37,6 +37,7 @@ class MissionControllerJack(Node):
         self.gesture_trigger_count = 3
         self.person_votes_needed = 3
         self.person_votes_limit = 10
+        self.bottle_votes_limit = 10
 
         # --- Subscribers ---
         self.create_subscription(String, '/vision/gesture_labels', self.gesture_callback, 10)
@@ -95,12 +96,7 @@ class MissionControllerJack(Node):
         self.bottle_bottom_norm = float(msg.data)
 
     def person_detected_callback(self, msg):
-        if bool(msg.data):
-            self.person_votes = min(self.person_votes_limit, self.person_votes + 1)
-        else:
-            self.person_votes = max(0, self.person_votes - 1)
-
-        self.person_detected = self.person_votes >= self.person_votes_needed
+        self.person_detected = bool(msg.data)
 
     def person_error_callback(self, msg):
         self.person_error = float(msg.data)
@@ -134,6 +130,8 @@ class MissionControllerJack(Node):
         self.open_hand_count = 0
         if new_state == "VERIFY_BOTTLE":
             self.bottle_votes = 0
+        if new_state == "VERIFY_PERSON":
+            self.person_votes = 0
         if new_state == "IDLE":
             self.go_to_person = True
         self.get_logger().info(f"State -> {new_state}")
@@ -189,7 +187,7 @@ class MissionControllerJack(Node):
         elif self.state == "VERIFY_BOTTLE":
             self.publish_stop()
             if self.bottle_detected:
-                self.bottle_votes = min(self.bottle_votes_needed, self.bottle_votes + 1)
+                self.bottle_votes = min(self.bottle_votes_limit, self.bottle_votes + 1)
             else:
                 self.bottle_votes = max(0, self.bottle_votes - 1)
 
@@ -238,15 +236,21 @@ class MissionControllerJack(Node):
                 self.publish_stop()
                 self.transition_to("RETURN_TO_START")
 
-        elif self.state == "TURN_TO_PERSON":
+        elif self.state == "VERIFY_PERSON":
             self.publish_stop()
             if self.person_detected:
-                self.get_logger().info("Person detected: driving toward person.")
-                self.transition_to("DRIVE_TO_PERSON")
+                self.person_votes = min(self.person_votes_limit, self.person_votes + 1)
             else:
-                self.go_to_person = False
-                self.get_logger().info("No person detected: returning to home position.")
-                self.transition_to("RELEASING_BOTTLE")
+                self.person_votes = max(0, self.person_votes - 1)
+
+            if elapsed >= self.inspect_duration_sec:
+                if self.person_votes >= self.person_votes_needed:
+                    self.get_logger().info("Person detected: driving toward person.")
+                    self.transition_to("DRIVE_TO_PERSON")
+                else:
+                    self.go_to_person = False
+                    self.get_logger().info("No person detected: returning to home position.")
+                    self.transition_to("RELEASING_BOTTLE")
 
         elif self.state == "DRIVE_TO_PERSON":
             if self.open_hand_count >= self.gesture_trigger_count:
@@ -301,7 +305,7 @@ class MissionControllerJack(Node):
             else:
                 linear_x = min(self.drive_speed, 0.5 * distance)
 
-            angular_z = max(-self.max_angular_z, min(self.max_angular_z, 1.0 * yaw_error))
+            angular_z = max(-self.max_angular_z, min(self.max_angular_z, 0.7 * yaw_error))
             self.publish_twist(linear_x, angular_z)
 
         elif self.state == 'RETURN_ALIGN':
@@ -316,13 +320,13 @@ class MissionControllerJack(Node):
                 self.publish_stop()
 
                 if self.have_bottle:
-                    self.transition_to("TURN_TO_PERSON")
+                    self.transition_to("VERIFY_PERSON")
                 else:
                     self.transition_to("IDLE")
                     self.get_logger().info('Returned to start pose!')
                 return
 
-            angular_z = max(-self.max_angular_z, min(self.max_angular_z, 1.0 * yaw_error))
+            angular_z = max(-self.max_angular_z, min(self.max_angular_z, 0.7 * yaw_error))
             self.publish_twist(0.0, angular_z)
 
 
