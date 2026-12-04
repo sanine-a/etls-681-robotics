@@ -12,21 +12,22 @@ class MissionControllerJack(Node):
 
         # --- Proportional Steering & Camera Offset ---
         # Camera is 8 cm to the right of robot center; tune setpoint & kp on hardware
-        self.kp = 0.8
+        self.kp = 0.6
         self.max_angular_z = 0.8
         self.drive_speed = 0.12
-        self.camera_offset_setpoint = -0.3
+        self.camera_offset_setpoint = -0.35
 
         # --- Bottle Distance & Final Creep (~24 cm camera bottom threshold) ---
         self.bottle_bottom_threshold = 0.92
         self.creep_speed = 0.08
         # Set creep_duration_sec so creep_speed * duration covers the remaining distance
-        self.creep_duration_sec = 1.1
+        self.creep_duration_sec = 0.8
 
         # --- Turn & Backup Parameters ---
         self.turn_speed = 0.55
         self.extra_turn = 0.2
         self.turn_180_duration_sec = (math.pi / self.turn_speed) + self.extra_turn
+        self.return_heading_offset_rad = 0.0
         self.backup_speed = -0.08
         self.backup_duration_sec = 1.3
 
@@ -34,6 +35,8 @@ class MissionControllerJack(Node):
         self.inspect_duration_sec = 2.0
         self.bottle_votes_needed = 3
         self.gesture_trigger_count = 3
+        self.person_votes_needed = 3
+        self.person_votes_limit = 10
 
         # --- Subscribers ---
         self.create_subscription(String, '/vision/gesture_labels', self.gesture_callback, 10)
@@ -63,6 +66,7 @@ class MissionControllerJack(Node):
         self.thumbs_up_count = 0
         self.open_hand_count = 0
         self.bottle_votes = 0
+        self.person_votes = 0
         self.start_pose = None
 
         # --- Mission State ---
@@ -91,7 +95,12 @@ class MissionControllerJack(Node):
         self.bottle_bottom_norm = float(msg.data)
 
     def person_detected_callback(self, msg):
-        self.person_detected = bool(msg.data)
+        if bool(msg.data):
+            self.person_votes = min(self.person_votes_limit, self.person_votes + 1)
+        else:
+            self.person_votes = max(0, self.person_votes - 1)
+
+        self.person_detected = self.person_votes >= self.person_votes_needed
 
     def person_error_callback(self, msg):
         self.person_error = float(msg.data)
@@ -292,13 +301,15 @@ class MissionControllerJack(Node):
             else:
                 linear_x = min(self.drive_speed, 0.5 * distance)
 
-            angular_z = max(-self.max_angular_z, min(self.max_angular_z, 1.5 * yaw_error))
+            angular_z = max(-self.max_angular_z, min(self.max_angular_z, 1.0 * yaw_error))
             self.publish_twist(linear_x, angular_z)
 
         elif self.state == 'RETURN_ALIGN':
-            start_yaw = self.get_yaw(self.start_pose.orientation)
+            target_yaw = self.normalize_angle(
+                self.get_yaw(self.start_pose.orientation) + self.return_heading_offset_rad
+            )
             current_yaw = self.get_yaw(self.current_pose.orientation)
-            yaw_error = self.normalize_angle(start_yaw - current_yaw)
+            yaw_error = self.normalize_angle(target_yaw - current_yaw)
 
             # Stop once within ~2 degrees of original heading
             if abs(yaw_error) < 0.035:
@@ -311,7 +322,7 @@ class MissionControllerJack(Node):
                     self.get_logger().info('Returned to start pose!')
                 return
 
-            angular_z = max(-self.max_angular_z, min(self.max_angular_z, 1.5 * yaw_error))
+            angular_z = max(-self.max_angular_z, min(self.max_angular_z, 1.0 * yaw_error))
             self.publish_twist(0.0, angular_z)
 
 
